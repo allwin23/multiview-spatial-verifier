@@ -18,7 +18,10 @@ from .exporters import export_to_coco, export_to_yolo
 from .ingest import load_scenes
 from .pipeline import run_pipeline
 from .profiler import profile_model_latency
+from .review_ops import apply_review_decisions
+from .robustness import evaluate_robustness
 from .detectors import DEFAULT_CLASSES, TorchvisionStudentDetector
+from .dataset import MultiViewDetectionDataset
 from .train_finetune import run_finetuning
 
 
@@ -36,6 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--checkpoint", default=None)
     p_run.add_argument("--min-iou", type=float, default=0.48)
     p_run.add_argument("--max-3d-dist", type=float, default=2.5)
+    p_run.add_argument("--render-viz", action="store_true")
 
     # train
     p_tr = sub.add_parser("train", help="Fine-tune compact PyTorch detector on scene-isolated splits.")
@@ -50,6 +54,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--lr", type=float, default=3e-4)
     p_tr.add_argument("--pretrained-backbone", action="store_true")
     p_tr.add_argument("--robust-aug", action="store_true")
+    p_tr.add_argument("--eval-robustness", action="store_true")
+    p_tr.add_argument("--min-consensus-score", type=float, default=0.0)
+    p_tr.add_argument("--hard-negatives", default=None)
 
     # export-coco
     p_coco = sub.add_parser("export-coco", help="Export auto_approved.jsonl to COCO JSON.")
@@ -95,6 +102,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--device", default="cpu")
     p_pr.add_argument("--iters", type=int, default=10)
 
+    # review-apply
+    p_ra = sub.add_parser("review-apply", help="Apply JSON review decisions to review_queue.jsonl.")
+    p_ra.add_argument("--review-queue", required=True)
+    p_ra.add_argument("--decisions-json", required=True)
+    p_ra.add_argument("--output-dir", required=True)
+    p_ra.add_argument("--auto-approved", default=None)
+
+    # robustness
+    p_rb = sub.add_parser("robustness", help="Evaluate detector under motion blur & occlusion corruptions.")
+    p_rb.add_argument("--input-dir", required=True)
+    p_rb.add_argument("--checkpoint", default=None)
+    p_rb.add_argument("--rig", default="synthetic_rig")
+    p_rb.add_argument("--device", default="cpu")
+
+    # serve
+    p_sv = sub.add_parser("serve", help="Launch FastAPI server via uvicorn.")
+    p_sv.add_argument("--host", default="0.0.0.0")
+    p_sv.add_argument("--port", type=int, default=8000)
+
     return parser
 
 
@@ -112,6 +138,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             device=args.device,
             checkpoint_path=args.checkpoint,
             consensus_config=cfg,
+            render_viz=args.render_viz,
         )
         print(json.dumps(res["metrics"], indent=2))
     elif args.command == "train":
@@ -127,6 +154,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             lr=args.lr,
             pretrained_backbone=args.pretrained_backbone,
             robust_aug=args.robust_aug,
+            min_consensus_score=args.min_consensus_score,
+            hard_negatives_jsonl=args.hard_negatives,
+            eval_robustness=args.eval_robustness,
         )
         print(json.dumps({"test_before": res["test_before"], "test_after": res["test_after"]}, indent=2))
     elif args.command == "export-coco":
@@ -152,6 +182,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif args.command == "profile":
         det = TorchvisionStudentDetector(checkpoint_path=args.checkpoint, classes=DEFAULT_CLASSES, device=args.device)
         print(json.dumps(profile_model_latency(det.model, device=args.device, measure_iters=args.iters), indent=2))
+    elif args.command == "review-apply":
+        decs = json.loads(Path(args.decisions_json).read_text(encoding="utf-8"))
+        audit = apply_review_decisions(
+            review_queue_jsonl=args.review_queue,
+            decisions=decs,
+            output_dir=args.output_dir,
+            auto_approved_jsonl=args.auto_approved,
+        )
+        print(json.dumps(audit, indent=2))
+    elif args.command == "robustness":
+        import torch
+
+        scenes = load_scenes(args.input_dir, rig_preset=args.rig)
+        samples = [
+            (sid, f.view_id, f.image_path, [g.to_dict() for g in f.ground_truth])
+            for sid, fs in scenes.items()
+            for f in fs
+        ]
+        ds = MultiViewDetectionDataset(samples, classes=DEFAULT_CLASSES)
+        det = TorchvisionStudentDetector(checkpoint_path=args.checkpoint, classes=DEFAULT_CLASSES, device=args.device)
+        print(json.dumps(evaluate_robustness(det.model, ds, DEFAULT_CLASSES, torch.device(args.device)), indent=2))
+    elif args.command == "serve":
+        import uvicorn
+
+        uvicorn.run("mv_verifier.api:app", host=args.host, port=args.port)
 
     return 0
 

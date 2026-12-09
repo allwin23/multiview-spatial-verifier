@@ -80,6 +80,7 @@ class Detection3D:
     width_m: float
     height_m: float
     depth_std_m: float = 0.0
+    truncated: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -110,6 +111,28 @@ class VerifiedAnnotation:
     status: Literal["auto_approved", "review_required"]
     dispute_reasons: List[str] = field(default_factory=list)
     proposal_origin: str = "dual_verified"  # "dual_verified" | "missing_discovery"
+    truncated: bool = False
+    annotation_id: str = ""
+    schema_version: str = "1.0"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class FusedObject3D:
+    """Scene-level physical 3D object fused across one or more overlapping camera views."""
+
+    object_id: str
+    scene_id: str
+    label: str
+    center_3d: Tuple[float, float, float]
+    width_m: float
+    height_m: float
+    confidence: float
+    supporting_views: List[str]
+    mean_ray_error_m: float = 0.0
+    status: Literal["auto_approved", "review_required"] = "auto_approved"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

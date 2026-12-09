@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
 
+from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
@@ -30,18 +31,26 @@ from .security import require_api_key, validate_upload_size
 
 logger = configure_logging()
 
+registry = DetectorRegistry()
+job_manager = BackgroundJobManager(max_workers=2)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    registry.clear()
+
+
 app = FastAPI(
     title="Multi-View Spatial Verifier API",
     version="0.2.0",
     description="Dual-model consensus auto-labeling, cross-view 3D verification, human review queue, and PyTorch evaluation API.",
+    lifespan=lifespan,
 )
 
 DEFAULT_CHECKPOINT = os.environ.get("MV_VERIFIER_CHECKPOINT")
 DEFAULT_REPORT_PATH = os.environ.get("MV_VERIFIER_REPORT_PATH", "artifacts/report.html")
 DEFAULT_QUEUE_DIR = os.environ.get("MV_VERIFIER_QUEUE_DIR", "artifacts/api_run")
-
-registry = DetectorRegistry()
-job_manager = BackgroundJobManager(max_workers=2)
 
 _metrics_lock = threading.Lock()
 _prom_counters: Dict[str, int] = {
@@ -111,12 +120,22 @@ class DriftCheckRequest(BaseModel):
 
 
 @app.get("/health")
+@app.get("/livez")
 def health() -> Dict[str, object]:
     return {
         "status": "ok",
         "service": "multiview-spatial-verifier",
         "version": "0.2.0",
         "cached_models": registry.size(),
+    }
+
+
+@app.get("/readyz")
+def readiness() -> Dict[str, object]:
+    return {
+        "status": "ready",
+        "cached_models": registry.size(),
+        "active_jobs": len(job_manager.list_jobs()),
     }
 
 

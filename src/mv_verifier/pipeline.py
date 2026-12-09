@@ -29,6 +29,7 @@ from .metrics_3d import evaluate_fused_3d
 from .report import generate_html_report
 from .schemas import Detection3D, FusedObject3D, PipelineMetrics, SceneFrame, VerifiedAnnotation
 from .triage import write_triage_outputs
+from .visualizer import render_annotated_frames
 
 
 def build_backends(
@@ -81,6 +82,7 @@ def run_pipeline(
     depth_estimator: Optional[BaseDepthEstimator] = None,
     fuse_3d: bool = True,
     export_coco: bool = True,
+    render_viz: bool = False,
 ) -> Dict[str, object]:
     """Run full multi-view annotation, dual-verifier + 3D spatial check, triage, and reporting."""
     out = Path(output_dir)
@@ -236,11 +238,17 @@ def run_pipeline(
         writer.writerow({k: metrics_dict[k] for k in fieldnames})
 
     report_path = generate_html_report(out / "report.html", metrics_dict, all_annotations)
+    viz_paths = (
+        render_annotated_frames(all_annotations, frame_lookup, out / "annotated_frames")
+        if render_viz
+        else []
+    )
     return {
         "metrics": metrics_dict,
         "triage": triage_summary,
         "fused_objects_count": len(all_fused_objects),
         "coco_export": coco_summary,
+        "annotated_frames": viz_paths,
         "report_html": str(report_path),
     }
 

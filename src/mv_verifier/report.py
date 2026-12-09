@@ -105,6 +105,19 @@ def generate_html_report(
             )
         return "\n".join(buf)
 
+    m3d_block = ""
+    if metrics.get("metrics_3d"):
+        m3 = metrics["metrics_3d"]
+        m3d_block = f"""
+        <div class="card">
+          <h2>3D Fused Object Evaluation (Scene-Level BEV)</h2>
+          <p>3D Precision@2.0m = <b>{m3.get('precision_3d', 0)*100:.1f}%</b> |
+             3D Recall@2.0m = <b>{m3.get('recall_3d', 0)*100:.1f}%</b> |
+             3D F1@2.0m = <b>{m3.get('f1_3d', 0)*100:.1f}%</b> |
+             Mean Translation Error (ATE) = <b>{m3.get('ate_m', 0):.3f} m</b></p>
+        </div>
+        """
+
     train_block = ""
     if training_comparison:
         tb = training_comparison.get("test_before", {})
@@ -145,6 +158,7 @@ def generate_html_report(
     <div class="kpi"><div class="label">Latency p50 / p95</div><div class="val">{metrics.get('p50_ms', 0):.1f} / {metrics.get('p95_ms', 0):.1f} ms</div></div>
   </div>
   {train_block}
+  {m3d_block}
   <div class="card flex">
     <div>
       <h2>BEV Spatial Cognitive Map</h2>

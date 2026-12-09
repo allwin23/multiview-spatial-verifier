@@ -20,6 +20,8 @@ from .active_learning import select_active_learning_batch
 from .consensus import ConsensusConfig
 from .detectors import DEFAULT_CLASSES
 from .drift import compute_dataset_profile, detect_drift
+from .experiments import load_experiments
+from .exporters import export_to_coco
 from .ingest import load_scenes
 from .jobs import BackgroundJobManager
 from .logging_config import configure_logging
@@ -347,6 +349,22 @@ def drift_check(req: DriftCheckRequest) -> Dict[str, object]:
         "current": cur_prof,
         "drift": detect_drift(ref_prof, cur_prof, psi_threshold=req.psi_threshold),
     }
+
+
+@app.post("/export/coco", dependencies=[Depends(require_api_key)])
+def export_coco_endpoint(
+    input_jsonl: str,
+    output_json: str = "artifacts/api_run/export_coco.json",
+) -> Dict[str, object]:
+    if not Path(input_jsonl).exists():
+        raise HTTPException(status_code=404, detail=f"input_jsonl not found: {input_jsonl}")
+    return export_to_coco(input_jsonl, output_json)
+
+
+@app.get("/experiments")
+def get_experiments(log_file: str = "artifacts/experiments.jsonl") -> Dict[str, object]:
+    items = load_experiments(log_file)
+    return {"count": len(items), "experiments": items}
 
 
 @app.get("/report", response_class=HTMLResponse)

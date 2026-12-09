@@ -21,10 +21,11 @@ from typing import Dict, List
 
 from fastapi.testclient import TestClient
 
-from mv_verifier.api import app
+from mv_verifier.api import app, registry
 from mv_verifier.consensus import ConsensusConfig
 from mv_verifier.detectors import BaseDetector, ColorBlobLightweightDetector
-from mv_verifier.ingest import load_scenes
+from mv_verifier.experiments import log_experiment
+from mv_verifier.export_model import export_to_torchscript
 from mv_verifier.pipeline import run_pipeline
 from mv_verifier.schemas import Detection2D, SceneFrame
 from mv_verifier.train_finetune import run_finetuning
@@ -121,7 +122,7 @@ def main() -> None:
         vlm_detector=vlm_verifier,
     )
 
-    print("[3/4] Running scene-grouped PyTorch fine-tuning (AMP when CUDA available)...")
+    print("[3/5] Running scene-grouped PyTorch fine-tuning + ECE + robustness eval...")
     train_res = run_finetuning(
         input_dir=data_dir,
         output_dir=train_dir,
@@ -133,21 +134,31 @@ def main() -> None:
         lr=args.lr,
         seed=args.seed,
         pretrained_backbone=args.pretrained_backbone,
+        eval_robustness=True,
     )
 
-    print("[4/4] Measuring FastAPI /evaluate endpoint latency on held-out scenes...")
-    client = TestClient(app)
-    eval_resp = client.post(
-        "/evaluate",
-        json={
-            "input_dir": str(data_dir),
-            "rig_preset": "synthetic_rig",
-            "checkpoint_path": train_res["checkpoints"]["best"],
-            "device": "cpu" if args.device == "auto" else args.device,
-            "conf_threshold": 0.35,
-            "iou_threshold": 0.50,
-        },
+    print("[4/5] Exporting fine-tuned model to TorchScript & verifying parity...")
+    ts_res = export_to_torchscript(
+        checkpoint_path=train_res["checkpoints"]["best"],
+        output_path=train_dir / "best_detector_scripted.pt",
+        device="cpu",
+        verify_parity=True,
     )
+
+    print("[5/5] Measuring FastAPI /evaluate endpoint latency (warm cached registry)...")
+    registry.clear()
+    client = TestClient(app)
+    eval_payload = {
+        "input_dir": str(data_dir),
+        "rig_preset": "synthetic_rig",
+        "checkpoint_path": train_res["checkpoints"]["best"],
+        "device": "cpu" if args.device == "auto" else args.device,
+        "conf_threshold": 0.35,
+        "iou_threshold": 0.50,
+    }
+    # Warmup call loads checkpoint into DetectorRegistry; second call measures steady-state serving latency
+    _ = client.post("/evaluate", json=eval_payload)
+    eval_resp = client.post("/evaluate", json=eval_payload)
     eval_resp.raise_for_status()
     api_eval = eval_resp.json()
 
@@ -155,9 +166,24 @@ def main() -> None:
         "auto_labeling": pipe_res["metrics"],
         "finetuning_test_before": train_res["test_before"],
         "finetuning_test_after": train_res["test_after"],
-        "api_evaluate": api_eval["metrics"],
+        "test_ece": train_res["test_ece"],
+        "test_robustness": train_res["test_robustness"],
+        "torchscript_export": ts_res,
+        "api_evaluate_warm": api_eval["metrics"],
     }
     (work / "benchmark_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    log_experiment(
+        work / "experiments.jsonl",
+        run_name=f"bench_s{args.num_scenes}_e{args.epochs}",
+        config=vars(args),
+        metrics={
+            "auto_accept_rate": pipe_res["metrics"]["auto_accept_rate"],
+            "estimated_precision": pipe_res["metrics"]["estimated_precision"],
+            "test_mAP50_after": train_res["test_after"]["mAP_50"],
+            "test_f1_after": train_res["test_after"]["f1"],
+            "api_p95_ms": api_eval["metrics"]["p95_ms"],
+        },
+    )
 
     with (work / "benchmark_summary.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)

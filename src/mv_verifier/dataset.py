@@ -6,7 +6,7 @@ import json
 import random
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 from PIL import Image
@@ -64,6 +64,7 @@ class MultiViewDetectionDataset(Dataset):
         self,
         samples: List[Tuple[str, str, str, List[Dict]]],
         classes: Sequence[str] = DEFAULT_CLASSES,
+        transform: Optional[Callable] = None,
     ) -> None:
         """Args:
             samples: list of `(scene_id, view_id, image_path, boxes)` where each box dict has
@@ -71,6 +72,7 @@ class MultiViewDetectionDataset(Dataset):
         """
         self.samples = samples
         self.class_to_idx = {name: idx for idx, name in enumerate(classes)}
+        self.transform = transform
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -108,6 +110,8 @@ class MultiViewDetectionDataset(Dataset):
             "area": area_t,
             "iscrowd": torch.zeros((len(valid_labels),), dtype=torch.int64),
         }
+        if self.transform is not None:
+            img_tensor, target = self.transform(img_tensor, target)
         return img_tensor, target
 
 
@@ -116,6 +120,7 @@ def build_datasets_from_verified_and_gt(
     auto_approved_jsonl: str | Path,
     classes: Sequence[str] = DEFAULT_CLASSES,
     seed: int = 42,
+    train_transform: Optional[Callable] = None,
 ) -> Tuple[Dict[str, MultiViewDetectionDataset], Dict[str, List[str]]]:
     """Build scene-isolated datasets:
     - `train`: uses `auto_approved.jsonl` pseudo-labels (plus frame records)
@@ -156,6 +161,10 @@ def build_datasets_from_verified_and_gt(
                     if not boxes:
                         boxes = approved_by_key.get((sid, frame.view_id), [])
                 samples.append((sid, frame.view_id, frame.image_path, boxes))
-        datasets[split_name] = MultiViewDetectionDataset(samples, classes=classes)
+        datasets[split_name] = MultiViewDetectionDataset(
+            samples,
+            classes=classes,
+            transform=train_transform if split_name == "train" else None,
+        )
 
     return datasets, splits

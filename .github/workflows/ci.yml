@@ -21,3 +21,11 @@ jobs:
           pip install -e ".[dev]"
       - name: Run pytest
         run: pytest -v
+      - name: CLI smoke checks
+        run: |
+          mv-cli --help
+          mv-cli validate-rig --rig nuscenes
+          mv-cli validate-rig --rig waymo
+          mv-cli validate-rig --rig argoverse
+          python scripts/generate_synthetic_scenes.py --output-dir /tmp/ci_scenes --num-scenes 3
+          mv-cli dedup --input-dir /tmp/ci_scenes

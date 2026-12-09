@@ -270,13 +270,15 @@ def get_rig_preset(
     return result
 
 
-def load_calibrations_from_json(path: str | Path) -> Dict[str, CameraCalibration]:
+def load_calibrations_from_json(path: str | Path, validate: bool = True) -> Dict[str, CameraCalibration]:
     """Load per-view CameraCalibration dictionary from a JSON file."""
+    from .calib_validator import validate_calibration
+
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     cams = raw.get("cameras", raw)
     result: Dict[str, CameraCalibration] = {}
     for view_id, cfg in cams.items():
-        result[view_id] = CameraCalibration(
+        calib = CameraCalibration(
             view_id=view_id,
             intrinsic=_normalize_intrinsic(cfg["intrinsic"]),
             rotation=cfg["rotation"],
@@ -284,4 +286,9 @@ def load_calibrations_from_json(path: str | Path) -> Dict[str, CameraCalibration
             image_width=int(cfg.get("image_width", 640)),
             image_height=int(cfg.get("image_height", 384)),
         )
+        if validate:
+            ok, errs = validate_calibration(calib)
+            if not ok:
+                raise ValueError(f"Invalid calibration for view '{view_id}': {', '.join(errs)}")
+        result[view_id] = calib
     return result

@@ -115,19 +115,44 @@ class MultiViewDetectionDataset(Dataset):
         return img_tensor, target
 
 
+def summarize_class_distribution(dataset: MultiViewDetectionDataset) -> Dict[str, int]:
+    """Return per-class bounding-box counts in a detection dataset."""
+    from collections import Counter
+
+    counts: Counter[str] = Counter()
+    for _, _, _, boxes in dataset.samples:
+        for b in boxes:
+            counts[str(b["label"]).lower()] += 1
+    return dict(sorted(counts.items()))
+
+
 def build_datasets_from_verified_and_gt(
     scenes: Dict[str, List[SceneFrame]],
     auto_approved_jsonl: str | Path,
     classes: Sequence[str] = DEFAULT_CLASSES,
     seed: int = 42,
     train_transform: Optional[Callable] = None,
+    min_consensus_score: float = 0.0,
+    hard_negatives_jsonl: Optional[str | Path] = None,
 ) -> Tuple[Dict[str, MultiViewDetectionDataset], Dict[str, List[str]]]:
     """Build scene-isolated datasets:
-    - `train`: uses `auto_approved.jsonl` pseudo-labels (plus frame records)
+    - `train`: uses `auto_approved.jsonl` pseudo-labels (filtered by `min_consensus_score` and excluding `hard_negatives`)
     - `val` / `test`: uses held-out ground-truth annotations for unbiased evaluation.
     """
+    from .consensus import box_iou
+
     splits = split_scenes_isolated(list(scenes.keys()), seed=seed)
     verify_no_scene_leakage(splits)
+
+    hard_neg_by_key: Dict[Tuple[str, str], List[Tuple[float, float, float, float]]] = defaultdict(list)
+    if hard_negatives_jsonl and Path(hard_negatives_jsonl).exists():
+        for line in Path(hard_negatives_jsonl).read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            hn = json.loads(line)
+            bx = hn.get("box")
+            if bx and len(bx) == 4:
+                hard_neg_by_key[(hn["scene_id"], hn["view_id"])].append(tuple(float(v) for v in bx))
 
     approved_by_key: Dict[Tuple[str, str], List[Dict]] = defaultdict(list)
     p = Path(auto_approved_jsonl)
@@ -136,7 +161,13 @@ def build_datasets_from_verified_and_gt(
             if not line.strip():
                 continue
             rec = json.loads(line)
-            approved_by_key[(rec["scene_id"], rec["view_id"])].append(
+            if float(rec.get("consensus_score", 1.0)) < min_consensus_score:
+                continue
+            key = (rec["scene_id"], rec["view_id"])
+            box_t = (float(rec["x1"]), float(rec["y1"]), float(rec["x2"]), float(rec["y2"]))
+            if any(box_iou(box_t, neg_b) >= 0.70 for neg_b in hard_neg_by_key.get(key, [])):
+                continue
+            approved_by_key[key].append(
                 {
                     "label": rec["label"],
                     "x1": rec["x1"],

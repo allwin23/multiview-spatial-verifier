@@ -162,10 +162,43 @@ def main() -> None:
     eval_resp.raise_for_status()
     api_eval = eval_resp.json()
 
+    # Compute auto-labeling precision & auto-accept rate specifically on held-out val scenes
+    val_scene_set = set(train_res["scene_ids"]["val"])
+    all_anns = json.loads((pipe_dir / "all_annotations.json").read_text(encoding="utf-8"))
+    val_anns = [a for a in all_anns if a["scene_id"] in val_scene_set]
+    val_auto = [a for a in val_anns if a["status"] == "auto_approved"]
+    from mv_verifier.ingest import load_scenes
+    from mv_verifier.metrics import evaluate_detections
+
+    all_scenes = load_scenes(data_dir, rig_preset="synthetic_rig")
+    val_gt = {
+        (sid, f.view_id): [g.to_dict() for g in f.ground_truth]
+        for sid in val_scene_set
+        for f in all_scenes[sid]
+    }
+    val_auto_preds: Dict[tuple, List[Dict]] = {}
+    for a in val_auto:
+        val_auto_preds.setdefault((a["scene_id"], a["view_id"]), []).append(
+            {"label": a["label"], "x1": a["x1"], "y1": a["y1"], "x2": a["x2"], "y2": a["y2"], "conf": a["consensus_score"]}
+        )
+    val_auto_eval = evaluate_detections(val_auto_preds, val_gt, iou_threshold=0.50, conf_threshold=0.0)
+    val_auto_metrics = {
+        "val_scenes": sorted(val_scene_set),
+        "val_candidates": len(val_anns),
+        "val_auto_approved": len(val_auto),
+        "val_auto_accept_rate": round(len(val_auto) / max(1, len(val_anns)), 4),
+        "val_disagreement_rate": round((len(val_anns) - len(val_auto)) / max(1, len(val_anns)), 4),
+        "val_estimated_precision": val_auto_eval["precision"],
+    }
+
     summary = {
         "auto_labeling": pipe_res["metrics"],
+        "val_split_auto_labeling": val_auto_metrics,
+        "finetuning_val_before": train_res["val_before"],
+        "finetuning_val_after": train_res["val_after"],
         "finetuning_test_before": train_res["test_before"],
         "finetuning_test_after": train_res["test_after"],
+        "val_mAP_or_F1": train_res["val_mAP_or_F1"],
         "test_ece": train_res["test_ece"],
         "test_robustness": train_res["test_robustness"],
         "torchscript_export": ts_res,

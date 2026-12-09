@@ -200,7 +200,8 @@ class GroundingDINOVerifier(BaseDetector):
         )[0]
 
         dets: List[Detection2D] = []
-        for box, score, label in zip(results["boxes"], results["scores"], results["labels"]):
+        pred_labels = results.get("text_labels") or results.get("labels", [])
+        for box, score, label in zip(results["boxes"], results["scores"], pred_labels):
             b = [round(float(x), 2) for x in box.tolist()]
             dets.append(
                 Detection2D(

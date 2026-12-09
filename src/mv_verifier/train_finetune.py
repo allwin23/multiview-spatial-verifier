@@ -306,6 +306,12 @@ def run_finetuning(
         "scene_ids": splits,
         "val_before": val_before,
         "val_after": val_after,
+        "val_mAP_or_F1": {
+            "val_mAP_50": val_after["mAP_50"],
+            "val_f1": val_after["f1"],
+            "test_mAP_50": test_after["mAP_50"],
+            "test_f1": test_after["f1"],
+        },
         "test_before": test_before,
         "test_after": test_after,
         "val_threshold_tuning": val_threshold_tuning,

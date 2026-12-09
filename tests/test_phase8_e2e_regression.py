@@ -60,3 +60,61 @@ def test_full_system_cli_to_api_regression(tmp_path: Path):
     )
     assert r_eval.status_code == 200
     assert r_eval.json()["frames_evaluated"] == 18
+
+
+def test_hf_verifier_and_depth_estimator_adapters(tmp_path: Path):
+    import torch
+    from PIL import Image
+    from mv_verifier.calibration import get_rig_preset
+    from mv_verifier.detectors import DepthAnythingV2Estimator, GroundingDINOVerifier
+    from mv_verifier.schemas import SceneFrame
+
+    img_p = tmp_path / "Front.png"
+    Image.new("RGB", (640, 384), (100, 100, 100)).save(img_p)
+    frame = SceneFrame("s0", "Front", str(img_p), get_rig_preset("synthetic_rig")["Front"])
+
+    # Mock GroundingDINOVerifier bypassing HF download
+    vlm = GroundingDINOVerifier.__new__(GroundingDINOVerifier)
+    vlm.device = torch.device("cpu")
+    vlm.prompts = [["car", "person"]]
+    vlm.box_threshold = 0.3
+    vlm.text_threshold = 0.25
+
+    class _FakeInputs(dict):
+        input_ids = torch.zeros((1, 4), dtype=torch.long)
+        def to(self, _dev):
+            return self
+
+    class _FakeGProc:
+        def __call__(self, images, text, return_tensors):
+            return _FakeInputs()
+
+        def post_process_grounded_object_detection(self, outputs, input_ids, threshold, text_threshold, target_sizes):
+            return [{
+                "boxes": torch.tensor([[100.0, 120.0, 220.0, 210.0]]),
+                "scores": torch.tensor([0.87]),
+                "text_labels": ["car"],
+            }]
+
+    vlm.processor = _FakeGProc()
+    vlm.model = lambda **_kw: object()
+    dets = vlm.predict(frame)
+    assert len(dets) == 1 and dets[0].label == "car" and dets[0].source == "vlm"
+
+    # Mock DepthAnythingV2Estimator bypassing HF download
+    depth_est = DepthAnythingV2Estimator.__new__(DepthAnythingV2Estimator)
+    depth_est.device = torch.device("cpu")
+    depth_est.scale = 0.86
+
+    class _FakeDepthOut:
+        predicted_depth = torch.full((1, 48, 80), 10.0)
+
+    class _FakeDProc:
+        def __call__(self, images, return_tensors):
+            return _FakeInputs()
+
+    depth_est.processor = _FakeDProc()
+    depth_est.model = lambda **_kw: _FakeDepthOut()
+    dmap = depth_est.estimate_depth(frame)
+    assert dmap.shape == (384, 640)
+    assert abs(float(dmap[0, 0]) - 8.6) < 1e-4

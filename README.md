@@ -35,13 +35,13 @@ Measured via `scripts/run_benchmark.py --num-scenes 24 --epochs 12 --batch-size 
 
 | Stage / Metric | Baseline / Before | Verified / After | Notes |
 |---|---:|---:|---|
-| **Auto-Label Precision (2D)** | `68.15%` | **`100.00%`** | Dual 2D + 3D spatial gate filters hallucinations & label swaps |
-| **Auto-Accept Rate** | — | **`54.14%`** | `85 / 157` detections auto-approved (`45.86%` sent to `review_queue.jsonl`) |
+| **Auto-Label Precision (All / Held-Out Val)** | `68.15%` | **`100.00%` / `100.00%`** | Dual 2D + 3D spatial gate filters hallucinations & label swaps |
+| **Auto-Accept Rate (All / Held-Out Val)** | — | **`54.14%` / `62.50%`** | `85/157` overall (`15/24` held-out val) auto-approved; remainder in `review_queue.jsonl` |
 | **3D Fused Precision / ATE** | — | **`97.73%` / `0.257 m`** | `f1_3d = 63.70%` across BEV-fused multi-view clusters |
-| **Held-Out Test `mAP@0.5`** | `7.13%` | **`62.59%`** | Scene-grouped split (`17` train / `4` val / `3` test scenes, zero leakage) |
-| **Held-Out Test `F1`** | `0.00%` | **`65.38%`** | Held-out `ECE = 0.1354`; occlusion retention = `82.92%` |
+| **Held-Out Val `mAP@0.5` / `F1`** | `5.21% / 0.00%` | **`73.15%` / `82.14%`** | Scene-grouped split (`17` train / `4` val / `3` test scenes, zero leakage) |
+| **Held-Out Test `mAP@0.5` / `F1`** | `7.13% / 0.00%` | **`62.59%` / `65.38%`** | Held-out `ECE = 0.1354`; occlusion retention = `82.92%` |
 | **TorchScript Parity** | — | **`0.0` max diff** | Scripted `.pt` verified against eager PyTorch |
-| **CPU Inference (`p50` / `p95`)** | `71.25 / 88.87 ms` | **`44.49 / 52.43 ms`** | Warm FastAPI `/evaluate` across all 72 frames: `50.62 / 70.16 ms` (`80.33% mAP@0.5`) |
+| **CPU Inference (`p50` / `p95`)** | `52.52 / 67.07 ms` | **`54.50 / 62.96 ms`** | Warm FastAPI `/evaluate` across all 72 frames: `49.11 / 71.42 ms` (`80.33% mAP@0.5`) |
 
 ---
 

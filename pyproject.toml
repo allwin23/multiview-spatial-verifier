@@ -36,6 +36,7 @@ dev = [
 [project.scripts]
 mv-verifier = "mv_verifier.pipeline:main"
 mv-train = "mv_verifier.train_finetune:main"
+mv-cli = "mv_verifier.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -10,8 +10,12 @@ import cv2
 import numpy as np
 import torch
 import torchvision
+import functools
+
 from PIL import Image
+from torchvision.models.detection import _utils as det_utils
 from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
+from torchvision.models.detection.ssdlite import SSDLiteClassificationHead
 from torchvision.transforms import functional as TF
 
 from .schemas import Detection2D, SceneFrame
@@ -45,6 +49,33 @@ def build_compact_detector(
         in_features = model.roi_heads.box_predictor.cls_score.in_features
         model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
         return model
+
+    if arch == "ssdlite_mobilenet":
+        weights = (
+            torchvision.models.detection.SSDLite320_MobileNet_V3_Large_Weights.DEFAULT
+            if pretrained_backbone
+            else None
+        )
+        backbone_weights = (
+            torchvision.models.MobileNet_V3_Large_Weights.DEFAULT
+            if not pretrained_backbone
+            else None
+        )
+        model = torchvision.models.detection.ssdlite320_mobilenet_v3_large(
+            weights=weights,
+            weights_backbone=backbone_weights,
+        )
+        in_channels = det_utils.retrieve_out_channels(model.backbone, (320, 320))
+        num_anchors = model.anchor_generator.num_anchors_per_location()
+        norm_layer = functools.partial(torch.nn.BatchNorm2d, eps=0.001, momentum=0.03)
+        model.head.classification_head = SSDLiteClassificationHead(
+            in_channels=in_channels,
+            num_anchors=num_anchors,
+            num_classes=num_classes,
+            norm_layer=norm_layer,
+        )
+        return model
+
     raise ValueError(f"Unsupported compact detector architecture: {arch}")
 
 
@@ -74,15 +105,26 @@ class TorchvisionStudentDetector(BaseDetector):
         device: str = "cpu",
         score_threshold: float = 0.25,
         source_name: str = "primary",
+        arch: str = "fasterrcnn_mobilenet",
     ) -> None:
         self.classes = list(classes)
         self.device = torch.device(device)
         self.score_threshold = score_threshold
         self.source_name = source_name
 
-        self.model = build_compact_detector(num_classes=len(self.classes), pretrained_backbone=False)
+        state = None
         if checkpoint_path is not None and Path(checkpoint_path).exists():
             state = torch.load(checkpoint_path, map_location=self.device, weights_only=True)
+            if isinstance(state, dict) and "arch" in state:
+                arch = str(state["arch"])
+            if isinstance(state, dict) and "classes" in state:
+                self.classes = list(state["classes"])
+
+        self.arch = arch
+        self.model = build_compact_detector(
+            num_classes=len(self.classes), pretrained_backbone=False, arch=self.arch
+        )
+        if state is not None:
             model_state = state.get("model_state_dict", state)
             self.model.load_state_dict(model_state)
         self.model.to(self.device)

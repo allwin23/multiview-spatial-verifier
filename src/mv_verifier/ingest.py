@@ -7,12 +7,28 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from .calibration import get_rig_preset, load_calibrations_from_json
 from .schemas import CameraCalibration, GroundTruthBox, SceneFrame
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+def _inspect_image_size(img_path: Path) -> tuple[int, int]:
+    """Open and verify image integrity, returning `(width, height)`."""
+    if not img_path.exists():
+        raise FileNotFoundError(f"Scene image does not exist: {img_path}")
+    try:
+        with Image.open(img_path) as im:
+            im.verify()
+        with Image.open(img_path) as im2:
+            w, h = im2.size
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError(f"Corrupt or unreadable image file '{img_path}': {exc}") from exc
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Invalid image dimensions ({w}x{h}) for '{img_path}'")
+    return w, h
 
 
 def load_scenes(
@@ -67,16 +83,29 @@ def _load_from_manifest(
                 for vid, cfg in scene["calibration"].items()
             }
 
+        seen_views = set()
         for view in scene.get("views", []):
             view_id = str(view["view_id"])
+            if view_id in seen_views:
+                raise ValueError(f"Duplicate view_id '{view_id}' in scene '{scene_id}'")
+            seen_views.add(view_id)
+
             img_path = Path(view["image_path"])
             if not img_path.is_absolute():
                 img_path = (root / img_path).resolve()
-            with Image.open(img_path) as im:
-                w, h = im.size
+            w, h = _inspect_image_size(img_path)
 
             if scene_calibs and view_id in scene_calibs:
                 calib = scene_calibs[view_id]
+                if calib.image_width != w or calib.image_height != h:
+                    calib = CameraCalibration(
+                        view_id=calib.view_id,
+                        intrinsic=calib.intrinsic,
+                        rotation=calib.rotation,
+                        translation=calib.translation,
+                        image_width=w,
+                        image_height=h,
+                    )
             else:
                 preset = get_rig_preset(rig_name, est_rt=est_rt, image_size=(w, h))
                 if view_id not in preset:
@@ -152,8 +181,7 @@ def _load_from_directory_tree(
         )
         for img_path in img_files:
             view_id = img_path.stem
-            with Image.open(img_path) as im:
-                w, h = im.size
+            w, h = _inspect_image_size(img_path)
             if custom_calibs and view_id in custom_calibs:
                 calib = custom_calibs[view_id]
             else:

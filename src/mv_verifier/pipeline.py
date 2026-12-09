@@ -25,6 +25,7 @@ from .fusion import fuse_multiview_objects
 from .geometry import lift_detection_to_3d
 from .ingest import load_scenes
 from .metrics import compute_latency_percentiles, evaluate_detections
+from .metrics_3d import evaluate_fused_3d
 from .report import generate_html_report
 from .schemas import Detection3D, FusedObject3D, PipelineMetrics, SceneFrame, VerifiedAnnotation
 from .triage import write_triage_outputs
@@ -97,6 +98,7 @@ def run_pipeline(
     cfg = consensus_config or ConsensusConfig()
     all_annotations: List[VerifiedAnnotation] = []
     all_fused_objects: List[FusedObject3D] = []
+    fused_by_scene: Dict[str, List[FusedObject3D]] = {}
     frame_lookup: Dict[Tuple[str, str], SceneFrame] = {}
     scene_latencies_ms: List[float] = []
 
@@ -138,14 +140,14 @@ def run_pipeline(
         scene_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
         all_annotations.extend(scene_verified)
         if fuse_3d:
-            all_fused_objects.extend(
-                fuse_multiview_objects(
-                    scene_id=scene_id,
-                    annotations=scene_verified,
-                    calibrations=calibs,
-                    max_cluster_dist_m=cfg.max_3d_distance_m,
-                )
+            scene_fused = fuse_multiview_objects(
+                scene_id=scene_id,
+                annotations=scene_verified,
+                calibrations=calibs,
+                max_cluster_dist_m=cfg.max_3d_distance_m,
             )
+            fused_by_scene[scene_id] = scene_fused
+            all_fused_objects.extend(scene_fused)
 
         for ann in scene_verified:
             if ann.status == "auto_approved":
@@ -206,6 +208,8 @@ def run_pipeline(
     )
 
     metrics_dict = metrics.to_dict()
+    if fuse_3d and gt_by_img:
+        metrics_dict["metrics_3d"] = evaluate_fused_3d(fused_by_scene, scenes, match_radius_m=cfg.max_3d_distance_m)
     (out / "pipeline_metrics.json").write_text(json.dumps(metrics_dict, indent=2), encoding="utf-8")
     (out / "all_annotations.json").write_text(
         json.dumps([a.to_dict() for a in all_annotations], indent=2), encoding="utf-8"

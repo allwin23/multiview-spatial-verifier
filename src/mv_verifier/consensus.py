@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+from .depth_consistency import check_cross_view_depth_agreement
 from .geometry import euclidean_distance_3d, is_physically_plausible, project_world_to_view
 from .schemas import CameraCalibration, Detection2D, Detection3D, VerifiedAnnotation
 
@@ -202,6 +203,17 @@ def _evaluate_cross_view_consistency(
                 break
         if matched:
             supporting_matches += 1
+
+    if supporting_matches > 0:
+        depth_chk = check_cross_view_depth_agreement(
+            det3d=det3d,
+            neighbor_dets_3d=other_view_dets,
+            calibrations=all_view_calibs,
+            max_depth_discrepancy_ratio=0.45,
+            max_3d_distance_m=max_3d_distance_m,
+        )
+        if not depth_chk["consistent"]:
+            reasons.append(f"cross_view_depth_mismatch:{depth_chk['max_relative_depth_error']}")
 
     if expected_visible == 0:
         spatial_score = 0.80 if plausible else 0.25

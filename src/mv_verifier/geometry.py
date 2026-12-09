@@ -129,6 +129,65 @@ def project_world_to_view(
     return None
 
 
+def clamp_box(
+    box: Tuple[float, float, float, float],
+    width: int,
+    height: int,
+) -> Tuple[float, float, float, float]:
+    """Clamp `[x1, y1, x2, y2]` coordinates safely inside `[0, width] x [0, height]`."""
+    x1 = max(0.0, min(float(width - 1), float(box[0])))
+    y1 = max(0.0, min(float(height - 1), float(box[1])))
+    x2 = max(x1 + 1.0, min(float(width), float(box[2])))
+    y2 = max(y1 + 1.0, min(float(height), float(box[3])))
+    return (x1, y1, x2, y2)
+
+
+def is_truncated_box(
+    box: Tuple[float, float, float, float],
+    width: int,
+    height: int,
+    border_px: float = 4.0,
+) -> bool:
+    """Return True if bounding box touches any image border (object likely clipped)."""
+    x1, y1, x2, y2 = box
+    return (
+        x1 <= border_px
+        or y1 <= border_px
+        or x2 >= float(width) - border_px
+        or y2 >= float(height) - border_px
+    )
+
+
+def compute_ray_to_point_distance(
+    det: Detection2D,
+    point_3d: Tuple[float, float, float],
+    calib: CameraCalibration,
+) -> float:
+    """Compute perpendicular distance (meters) from camera optical ray through box center to `point_3d`."""
+    pose = calibration_to_pose_matrix(calib)
+    cam_origin = pose[:3, 3]
+
+    u = (det.x1 + det.x2) / 2.0
+    v = (det.y1 + det.y2) / 2.0
+    k = calib.intrinsic
+    ray_cam = np.array(
+        [(u - k[0][2]) / k[0][0], (v - k[1][2]) / k[1][1], 1.0],
+        dtype=np.float64,
+    )
+    ray_world = pose[:3, :3] @ ray_cam
+    norm = float(np.linalg.norm(ray_world))
+    if norm < 1e-9:
+        return 0.0
+    ray_dir = ray_world / norm
+
+    vec = np.asarray(point_3d, dtype=np.float64) - cam_origin
+    proj_len = float(np.dot(vec, ray_dir))
+    if proj_len <= 0.0:
+        return float(np.linalg.norm(vec))
+    closest = cam_origin + proj_len * ray_dir
+    return float(np.linalg.norm(np.asarray(point_3d, dtype=np.float64) - closest))
+
+
 def lift_detection_to_3d(
     det: Detection2D,
     depth_map: np.ndarray,
@@ -140,10 +199,13 @@ def lift_detection_to_3d(
     corners (a common failure mode when using single center-pixel lookup).
     """
     h, w = depth_map.shape[:2]
-    x1 = max(0, min(w - 1, int(round(det.x1))))
-    y1 = max(0, min(h - 1, int(round(det.y1))))
-    x2 = max(x1 + 1, min(w, int(round(det.x2))))
-    y2 = max(y1 + 1, min(h, int(round(det.y2))))
+    cx1_f, cy1_f, cx2_f, cy2_f = clamp_box(det.box, w, h)
+    truncated = is_truncated_box((cx1_f, cy1_f, cx2_f, cy2_f), w, h)
+
+    x1 = max(0, min(w - 1, int(round(cx1_f))))
+    y1 = max(0, min(h - 1, int(round(cy1_f))))
+    x2 = max(x1 + 1, min(w, int(round(cx2_f))))
+    y2 = max(y1 + 1, min(h, int(round(cy2_f))))
 
     bw = x2 - x1
     bh = y2 - y1
@@ -155,22 +217,23 @@ def lift_detection_to_3d(
     patch = depth_map[cy1:cy2, cx1:cx2]
     valid = patch[np.isfinite(patch) & (patch > 0.1)]
     if valid.size == 0:
-        uc = max(0, min(w - 1, int(round((det.x1 + det.x2) / 2.0))))
-        vc = max(0, min(h - 1, int(round((det.y1 + det.y2) / 2.0))))
-        depth_m = max(0.2, float(depth_map[vc, uc]))
+        uc = max(0, min(w - 1, int(round((cx1_f + cx2_f) / 2.0))))
+        vc = max(0, min(h - 1, int(round((cy1_f + cy2_f) / 2.0))))
+        raw_center = float(depth_map[vc, uc])
+        depth_m = max(0.2, raw_center) if math.isfinite(raw_center) else 10.0
         depth_std = 0.0
     else:
         depth_m = float(np.median(valid))
         depth_std = float(np.std(valid))
 
-    u_center = (det.x1 + det.x2) / 2.0
-    v_center = (det.y1 + det.y2) / 2.0
+    u_center = (cx1_f + cx2_f) / 2.0
+    v_center = (cy1_f + cy2_f) / 2.0
     center_3d = unproject_pixel(u_center, v_center, depth_m, calib)
 
     fx = calib.intrinsic[0][0]
     fy = calib.intrinsic[1][1]
-    width_m = ((det.x2 - det.x1) * depth_m) / max(1e-6, fx)
-    height_m = ((det.y2 - det.y1) * depth_m) / max(1e-6, fy)
+    width_m = ((cx2_f - cx1_f) * depth_m) / max(1e-6, fx)
+    height_m = ((cy2_f - cy1_f) * depth_m) / max(1e-6, fy)
 
     return Detection3D(
         detection=det,
@@ -179,6 +242,7 @@ def lift_detection_to_3d(
         width_m=round(width_m, 3),
         height_m=round(height_m, 3),
         depth_std_m=round(depth_std, 3),
+        truncated=truncated,
     )
 
 
@@ -192,7 +256,7 @@ def euclidean_distance_3d(
 
 def is_physically_plausible(det3d: Detection3D, max_depth_m: float = 120.0) -> Tuple[bool, Optional[str]]:
     """Validate depth range, depth stability, and physical box dimensions."""
-    if det3d.depth_m <= 0.2 or det3d.depth_m > max_depth_m:
+    if not math.isfinite(det3d.depth_m) or det3d.depth_m <= 0.2 or det3d.depth_m > max_depth_m:
         return False, f"depth_out_of_range:{det3d.depth_m:.2f}m"
     # High variance inside core patch suggests foreground/background bleed
     if det3d.depth_std_m > max(2.5, 0.35 * det3d.depth_m):
@@ -201,6 +265,9 @@ def is_physically_plausible(det3d: Detection3D, max_depth_m: float = 120.0) -> T
     label = det3d.detection.label.lower().strip()
     if label in CLASS_PHYSICAL_PRIORS:
         min_w, max_w, min_h, max_h = CLASS_PHYSICAL_PRIORS[label]
-        if not (min_w <= det3d.width_m <= max_w and min_h <= det3d.height_m <= max_h):
+        # Clipped/truncated objects on image boundaries naturally show reduced extent
+        eff_min_w = min_w * 0.35 if det3d.truncated else min_w
+        eff_min_h = min_h * 0.45 if det3d.truncated else min_h
+        if not (eff_min_w <= det3d.width_m <= max_w and eff_min_h <= det3d.height_m <= max_h):
             return False, f"implausible_size:{det3d.width_m:.2f}x{det3d.height_m:.2f}m"
     return True, None

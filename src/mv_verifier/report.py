@@ -71,14 +71,25 @@ def generate_html_report(
     disputed = [a for a in annotations if a.status != "auto_approved"][:80]
     approved = [a for a in annotations if a.status == "auto_approved"][:80]
 
-    def _rows(items: List[VerifiedAnnotation]) -> str:
+    def _rows(items: List[VerifiedAnnotation], interactive: bool = False) -> str:
         buf = []
         for a in items:
             reasons = ", ".join(a.dispute_reasons) if a.dispute_reasons else "—"
             badge_bg = "#dcfce7" if a.status == "auto_approved" else "#fee2e2"
             badge_fg = "#166534" if a.status == "auto_approved" else "#991b1b"
+            actions_td = ""
+            if interactive and a.annotation_id:
+                aid = html.escape(a.annotation_id)
+                actions_td = (
+                    f'<td><button onclick="resolveItem(\'{aid}\', \'approve\')" '
+                    'style="background:#16a34a;color:#fff;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;">Approve</button> '
+                    f'<button onclick="resolveItem(\'{aid}\', \'reject\')" '
+                    'style="background:#dc2626;color:#fff;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;">Reject</button></td>'
+                )
+            elif interactive:
+                actions_td = "<td>—</td>"
             buf.append(
-                "<tr>"
+                f'<tr id="row-{html.escape(a.annotation_id)}">'
                 f"<td>{html.escape(a.scene_id)}</td>"
                 f"<td>{html.escape(a.view_id)}</td>"
                 f"<td><b>{html.escape(a.label)}</b></td>"
@@ -89,6 +100,7 @@ def generate_html_report(
                 f"<td>{a.consensus_score:.2f}</td>"
                 f'<td><span style="background:{badge_bg};color:{badge_fg};padding:2px 6px;border-radius:4px;font-size:12px;">{html.escape(a.status)}</span></td>'
                 f"<td>{html.escape(reasons)}</td>"
+                f"{actions_td}"
                 "</tr>"
             )
         return "\n".join(buf)
@@ -147,17 +159,34 @@ def generate_html_report(
   <div class="card">
     <h2>Review Queue Sample ({len(disputed)} shown)</h2>
     <table>
-      <thead><tr><th>Scene</th><th>View</th><th>Label</th><th>Prim / VLM</th><th>IoU</th><th>3D Center</th><th>Spatial (Matches)</th><th>Consensus</th><th>Status</th><th>Dispute Reasons</th></tr></thead>
-      <tbody>{_rows(disputed)}</tbody>
+      <thead><tr><th>Scene</th><th>View</th><th>Label</th><th>Prim / VLM</th><th>IoU</th><th>3D Center</th><th>Spatial (Matches)</th><th>Consensus</th><th>Status</th><th>Dispute Reasons</th><th>Review Action</th></tr></thead>
+      <tbody>{_rows(disputed, interactive=True)}</tbody>
     </table>
   </div>
   <div class="card">
     <h2>Auto-Approved Sample ({len(approved)} shown)</h2>
     <table>
       <thead><tr><th>Scene</th><th>View</th><th>Label</th><th>Prim / VLM</th><th>IoU</th><th>3D Center</th><th>Spatial (Matches)</th><th>Consensus</th><th>Status</th><th>Dispute Reasons</th></tr></thead>
-      <tbody>{_rows(approved)}</tbody>
+      <tbody>{_rows(approved, interactive=False)}</tbody>
     </table>
   </div>
+<script>
+async function resolveItem(annotationId, action) {{
+  try {{
+    const resp = await fetch('/review-queue/' + annotationId + '/resolve', {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{action: action}})
+    }});
+    if (resp.ok) {{
+      const row = document.getElementById('row-' + annotationId);
+      if (row) row.style.opacity = '0.45';
+    }}
+  }} catch (err) {{
+    console.warn('Interactive review API unavailable in offline mode:', err);
+  }}
+}}
+</script>
 </body>
 </html>
 """

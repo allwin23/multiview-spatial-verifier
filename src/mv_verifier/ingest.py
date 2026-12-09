@@ -205,3 +205,17 @@ def _load_from_directory_tree(
             )
 
     return dict(scenes_out)
+
+
+def iter_scene_chunks(
+    input_dir: str | Path,
+    chunk_size: int = 10,
+    rig_preset: str = "synthetic_rig",
+    est_rt: bool = False,
+):
+    """Yield `(scene_id, frames)` slices of size `chunk_size` for memory-bounded batching."""
+    all_scenes = load_scenes(input_dir, rig_preset=rig_preset, est_rt=est_rt)
+    keys = sorted(all_scenes.keys())
+    for i in range(0, len(keys), max(1, chunk_size)):
+        batch_keys = keys[i : i + max(1, chunk_size)]
+        yield {k: all_scenes[k] for k in batch_keys}

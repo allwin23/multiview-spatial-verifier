@@ -15,8 +15,11 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+from .augmentations import DetectionTransform
+from .calibration_eval import compute_ece, find_optimal_conf_threshold
 from .dataset import MultiViewDetectionDataset, build_datasets_from_verified_and_gt, verify_no_scene_leakage
 from .detectors import DEFAULT_CLASSES, build_compact_detector
+from .error_analysis import analyze_errors_sliced
 from .ingest import load_scenes
 from .metrics import compute_latency_percentiles, evaluate_detections
 
@@ -34,15 +37,13 @@ def _set_seed(seed: int) -> None:
 
 
 @torch.inference_mode()
-def evaluate_model_on_dataset(
+def collect_predictions_and_gt(
     model: torch.nn.Module,
     dataset: MultiViewDetectionDataset,
     classes: Sequence[str],
     device: torch.device,
-    conf_threshold: float = 0.30,
-    iou_threshold: float = 0.50,
-) -> Dict[str, float]:
-    """Evaluate detector on a split and collect per-frame inference latencies."""
+) -> Tuple[Dict[Tuple[str, str], List[Dict]], Dict[Tuple[str, str], List[Dict]], List[float]]:
+    """Run inference over a dataset split and return `(preds_by_key, gt_by_key, latencies_ms)`."""
     model.eval()
     preds_by_key: Dict[Tuple[str, str], List[Dict]] = {}
     gt_by_key: Dict[Tuple[str, str], List[Dict]] = {}
@@ -76,7 +77,19 @@ def evaluate_model_on_dataset(
             for b, s, cls_idx in zip(boxes, scores, labels)
             if 0 < cls_idx < len(classes) and s >= 0.05
         ]
+    return preds_by_key, gt_by_key, latencies_ms
 
+
+def evaluate_model_on_dataset(
+    model: torch.nn.Module,
+    dataset: MultiViewDetectionDataset,
+    classes: Sequence[str],
+    device: torch.device,
+    conf_threshold: float = 0.30,
+    iou_threshold: float = 0.50,
+) -> Dict[str, float]:
+    """Evaluate detector on a split and collect per-frame inference latencies."""
+    preds_by_key, gt_by_key, latencies_ms = collect_predictions_and_gt(model, dataset, classes, device)
     det_metrics = evaluate_detections(
         preds_by_key,
         gt_by_key,
@@ -99,6 +112,11 @@ def run_finetuning(
     seed: int = 42,
     pretrained_backbone: bool = False,
     conf_threshold: float = 0.35,
+    arch: str = "fasterrcnn_mobilenet",
+    grad_accum_steps: int = 1,
+    early_stopping_patience: int = 10,
+    robust_aug: bool = False,
+    resume_from: Optional[str | Path] = None,
 ) -> Dict[str, object]:
     """Fine-tune compact PyTorch detector on scene-grouped splits with AMP (on CUDA) and eval."""
     _set_seed(seed)
@@ -113,21 +131,27 @@ def run_finetuning(
 
     scenes = load_scenes(input_dir, rig_preset=rig_preset)
     approved_path = Path(auto_approved_jsonl) if auto_approved_jsonl else (out / "auto_approved.jsonl")
+    train_tf = DetectionTransform(flip_prob=0.5, jitter=0.12, robust_aug=robust_aug)
 
     datasets, splits = build_datasets_from_verified_and_gt(
         scenes=scenes,
         auto_approved_jsonl=approved_path,
         classes=DEFAULT_CLASSES,
         seed=seed,
+        train_transform=train_tf,
     )
     verify_no_scene_leakage(splits)
 
     model = build_compact_detector(
         num_classes=len(DEFAULT_CLASSES),
         pretrained_backbone=pretrained_backbone,
+        arch=arch,
     ).to(device)
 
-    # Evaluate BEFORE fine-tuning
+    if resume_from and Path(resume_from).exists():
+        ckpt = torch.load(resume_from, map_location=device, weights_only=True)
+        model.load_state_dict(ckpt.get("model_state_dict", ckpt))
+
     val_before = evaluate_model_on_dataset(
         model, datasets["val"], DEFAULT_CLASSES, device, conf_threshold=conf_threshold
     )
@@ -150,36 +174,45 @@ def run_finetuning(
     scaler = torch.amp.GradScaler("cuda") if use_amp else None
 
     best_val_score = -1.0
+    epochs_without_improvement = 0
     best_ckpt_path = out / "best_detector.pt"
     last_ckpt_path = out / "last_detector.pt"
     history: List[Dict[str, float]] = []
 
+    accum = max(1, grad_accum_steps)
     for epoch in range(1, epochs + 1):
         model.train()
         epoch_loss = 0.0
         steps = 0
-        for images, targets in train_loader:
+        optimizer.zero_grad(set_to_none=True)
+
+        for step_idx, (images, targets) in enumerate(train_loader, start=1):
             images = [img.to(device) for img in images]
             targets = [{k: v.to(device) for k, v in t.items()} for t in targets]
 
-            optimizer.zero_grad(set_to_none=True)
             ctx = torch.amp.autocast("cuda") if use_amp else nullcontext()
             with ctx:
                 loss_dict = model(images, targets)
-                loss = sum(loss_dict.values())
+                raw_loss = sum(loss_dict.values())
+                loss = raw_loss / float(accum)
 
             if scaler is not None:
                 scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
-                scaler.step(optimizer)
-                scaler.update()
             else:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
-                optimizer.step()
 
-            epoch_loss += float(loss.detach().cpu().item())
+            if step_idx % accum == 0 or step_idx == len(train_loader):
+                if scaler is not None:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                    optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+
+            epoch_loss += float(raw_loss.detach().cpu().item())
             steps += 1
 
         scheduler.step()
@@ -192,43 +225,62 @@ def run_finetuning(
 
         if score >= best_val_score:
             best_val_score = score
+            epochs_without_improvement = 0
             torch.save(
                 {
                     "epoch": epoch,
+                    "arch": arch,
                     "classes": list(DEFAULT_CLASSES),
                     "model_state_dict": model.state_dict(),
                     "val_metrics": val_metrics,
                 },
                 best_ckpt_path,
             )
+        else:
+            epochs_without_improvement += 1
+            if epochs_without_improvement >= early_stopping_patience:
+                break
 
     torch.save(
         {
-            "epoch": epochs,
+            "epoch": len(history),
+            "arch": arch,
             "classes": list(DEFAULT_CLASSES),
             "model_state_dict": model.state_dict(),
         },
         last_ckpt_path,
     )
 
-    # Load best checkpoint for final held-out test evaluation
     if best_ckpt_path.exists():
         best_state = torch.load(best_ckpt_path, map_location=device, weights_only=True)
         model.load_state_dict(best_state["model_state_dict"])
 
-    val_after = evaluate_model_on_dataset(
-        model, datasets["val"], DEFAULT_CLASSES, device, conf_threshold=conf_threshold
-    )
-    test_after = evaluate_model_on_dataset(
-        model, datasets["test"], DEFAULT_CLASSES, device, conf_threshold=conf_threshold
-    )
+    val_preds, val_gt, val_lats = collect_predictions_and_gt(model, datasets["val"], DEFAULT_CLASSES, device)
+    test_preds, test_gt, test_lats = collect_predictions_and_gt(model, datasets["test"], DEFAULT_CLASSES, device)
+
+    val_after = {
+        **evaluate_detections(val_preds, val_gt, iou_threshold=0.50, conf_threshold=conf_threshold),
+        **compute_latency_percentiles(val_lats),
+    }
+    test_after = {
+        **evaluate_detections(test_preds, test_gt, iou_threshold=0.50, conf_threshold=conf_threshold),
+        **compute_latency_percentiles(test_lats),
+    }
+
+    val_threshold_tuning = find_optimal_conf_threshold(val_preds, val_gt)
+    test_ece = compute_ece(test_preds, test_gt)
+    test_error_slices = analyze_errors_sliced(test_preds, test_gt, conf_threshold=conf_threshold)
 
     report = {
+        "arch": arch,
         "device": str(device),
         "amp_enabled": use_amp,
-        "epochs": epochs,
+        "epochs_requested": epochs,
+        "epochs_ran": len(history),
         "batch_size": batch_size,
+        "grad_accum_steps": accum,
         "learning_rate": lr,
+        "robust_aug": robust_aug,
         "seed": seed,
         "scene_splits": {k: len(v) for k, v in splits.items()},
         "scene_ids": splits,
@@ -236,6 +288,9 @@ def run_finetuning(
         "val_after": val_after,
         "test_before": test_before,
         "test_after": test_after,
+        "val_threshold_tuning": val_threshold_tuning,
+        "test_ece": test_ece,
+        "test_error_slices": test_error_slices,
         "history": history,
         "checkpoints": {
             "best": str(best_ckpt_path),
@@ -280,12 +335,17 @@ def main() -> None:
     parser.add_argument("--output-dir", required=True, help="Output directory for checkpoints and metrics.")
     parser.add_argument("--auto-approved", default=None, help="Path to auto_approved.jsonl from consensus pipeline.")
     parser.add_argument("--rig", default="synthetic_rig", help="Camera rig preset name.")
+    parser.add_argument("--arch", default="fasterrcnn_mobilenet", choices=["fasterrcnn_mobilenet", "ssdlite_mobilenet"])
     parser.add_argument("--device", default="auto", help="Device: auto | cpu | cuda.")
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--grad-accum-steps", type=int, default=1)
+    parser.add_argument("--early-stopping-patience", type=int, default=10)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--pretrained-backbone", action="store_true", help="Initialize MobileNetV3 backbone from ImageNet.")
+    parser.add_argument("--pretrained-backbone", action="store_true", help="Initialize backbone from ImageNet/COCO weights.")
+    parser.add_argument("--robust-aug", action="store_true", help="Enable motion-blur and occlusion robustness augmentations.")
+    parser.add_argument("--resume-from", default=None, help="Optional checkpoint path to resume training from.")
     args = parser.parse_args()
 
     result = run_finetuning(
@@ -299,8 +359,13 @@ def main() -> None:
         lr=args.lr,
         seed=args.seed,
         pretrained_backbone=args.pretrained_backbone,
+        arch=args.arch,
+        grad_accum_steps=args.grad_accum_steps,
+        early_stopping_patience=args.early_stopping_patience,
+        robust_aug=args.robust_aug,
+        resume_from=args.resume_from,
     )
-    print(json.dumps({"test_before": result["test_before"], "test_after": result["test_after"]}, indent=2))
+    print(json.dumps({"test_before": result["test_before"], "test_after": result["test_after"], "test_ece": result["test_ece"]}, indent=2))
 
 
 if __name__ == "__main__":

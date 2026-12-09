@@ -10,11 +10,16 @@ from typing import Dict, List, Sequence
 from .detectors import DEFAULT_CLASSES
 
 
-def _load_jsonl(path: str | Path) -> List[Dict]:
+def _load_jsonl(path: str | Path, allow_missing: bool = False) -> List[Dict]:
     p = Path(path)
     if not p.exists():
+        if allow_missing:
+            return []
         raise FileNotFoundError(f"Annotation JSONL not found: {p}")
-    return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    text = p.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
 def export_to_coco(

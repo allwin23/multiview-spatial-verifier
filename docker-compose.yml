@@ -1,0 +1,11 @@
+services:
+  mv-verifier-api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      MV_VERIFIER_LOG_LEVEL: INFO
+      MV_VERIFIER_QUEUE_DIR: /app/artifacts/api_run
+    volumes:
+      - ./artifacts:/app/artifacts
+    restart: unless-stopped

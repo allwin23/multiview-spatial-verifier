@@ -68,8 +68,8 @@ def evaluate_detections(
                         )
                     )
 
-        # Sort predictions descending by confidence for AP curve
-        cls_preds.sort(key=lambda item: item[1], reverse=True)
+        # Sort predictions descending by confidence with deterministic tie-breaking
+        cls_preds.sort(key=lambda item: (item[1], item[0], item[2]), reverse=True)
         tp_curve = np.zeros(len(cls_preds), dtype=np.float64)
         fp_curve = np.zeros(len(cls_preds), dtype=np.float64)
 

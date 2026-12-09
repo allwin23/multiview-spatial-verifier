@@ -20,11 +20,13 @@ from .detectors import (
     LoadedDepthEstimator,
     TorchvisionStudentDetector,
 )
+from .exporters import export_to_coco
+from .fusion import fuse_multiview_objects
 from .geometry import lift_detection_to_3d
 from .ingest import load_scenes
 from .metrics import compute_latency_percentiles, evaluate_detections
 from .report import generate_html_report
-from .schemas import Detection3D, PipelineMetrics, SceneFrame, VerifiedAnnotation
+from .schemas import Detection3D, FusedObject3D, PipelineMetrics, SceneFrame, VerifiedAnnotation
 from .triage import write_triage_outputs
 
 
@@ -76,6 +78,8 @@ def run_pipeline(
     primary_detector: Optional[BaseDetector] = None,
     vlm_detector: Optional[BaseDetector] = None,
     depth_estimator: Optional[BaseDepthEstimator] = None,
+    fuse_3d: bool = True,
+    export_coco: bool = True,
 ) -> Dict[str, object]:
     """Run full multi-view annotation, dual-verifier + 3D spatial check, triage, and reporting."""
     out = Path(output_dir)
@@ -92,6 +96,7 @@ def run_pipeline(
 
     cfg = consensus_config or ConsensusConfig()
     all_annotations: List[VerifiedAnnotation] = []
+    all_fused_objects: List[FusedObject3D] = []
     frame_lookup: Dict[Tuple[str, str], SceneFrame] = {}
     scene_latencies_ms: List[float] = []
 
@@ -132,6 +137,15 @@ def run_pipeline(
         )
         scene_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
         all_annotations.extend(scene_verified)
+        if fuse_3d:
+            all_fused_objects.extend(
+                fuse_multiview_objects(
+                    scene_id=scene_id,
+                    annotations=scene_verified,
+                    calibrations=calibs,
+                    max_cluster_dist_m=cfg.max_3d_distance_m,
+                )
+            )
 
         for ann in scene_verified:
             if ann.status == "auto_approved":
@@ -147,6 +161,13 @@ def run_pipeline(
                 )
 
     triage_summary = write_triage_outputs(out, all_annotations, frame_lookup)
+    if fuse_3d:
+        with (out / "fused_objects.jsonl").open("w", encoding="utf-8") as f:
+            for obj in all_fused_objects:
+                f.write(json.dumps(obj.to_dict()) + "\n")
+    coco_summary = None
+    if export_coco:
+        coco_summary = export_to_coco(out / "auto_approved.jsonl", out / "auto_approved_coco.json")
     lat = compute_latency_percentiles(scene_latencies_ms)
 
     est_prec = est_rec = est_f1 = base_prec = None
@@ -214,6 +235,8 @@ def run_pipeline(
     return {
         "metrics": metrics_dict,
         "triage": triage_summary,
+        "fused_objects_count": len(all_fused_objects),
+        "coco_export": coco_summary,
         "report_html": str(report_path),
     }
 

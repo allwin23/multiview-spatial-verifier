@@ -1,0 +1,29 @@
+# Python & venv
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Artifacts, datasets, checkpoints, logs
+artifacts/
+data/
+logs/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Dict, Optional, Sequence
 
@@ -24,23 +25,29 @@ def export_to_torchscript(
         device=device,
     )
     model = detector.model.eval()
-    scripted = torch.jit.script(model)
-
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    scripted.save(str(out))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=FutureWarning)
+        warnings.simplefilter("ignore", category=UserWarning)
+        scripted = torch.jit.script(model)
+        scripted.save(str(out))
 
     parity_ok = True
     max_box_diff = 0.0
     if verify_parity:
-        reloaded = torch.jit.load(str(out), map_location=device)
-        reloaded.eval()
-        sample = [torch.rand(3, 320, 320, device=device)]
-        with torch.inference_mode():
-            eager_out = model(sample)[0]
-            # TorchVision scripted detection models return (losses_dict, detections_list)
-            _, ts_list = reloaded(sample)
-            ts_out = ts_list[0]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=FutureWarning)
+            warnings.simplefilter("ignore", category=UserWarning)
+            reloaded = torch.jit.load(str(out), map_location=device)
+            reloaded.eval()
+            sample = [torch.rand(3, 320, 320, device=device)]
+            with torch.inference_mode():
+                eager_out = model(sample)[0]
+                # TorchVision scripted detection models return (losses_dict, detections_list)
+                _, ts_list = reloaded(sample)
+                ts_out = ts_list[0]
         if eager_out["boxes"].numel() > 0 and ts_out["boxes"].numel() > 0:
             max_box_diff = float(torch.max(torch.abs(eager_out["boxes"] - ts_out["boxes"])).item())
             parity_ok = max_box_diff < 1e-3

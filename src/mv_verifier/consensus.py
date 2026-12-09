@@ -9,13 +9,40 @@ projection checks, and structured dispute triage.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from scipy.optimize import linear_sum_assignment
 
 from .geometry import euclidean_distance_3d, is_physically_plausible, project_world_to_view
 from .schemas import CameraCalibration, Detection2D, Detection3D, VerifiedAnnotation
 
 Box = Tuple[float, float, float, float]
+
+LABEL_ALIASES: Dict[str, str] = {
+    "pedestrian": "person",
+    "human": "person",
+    "walker": "person",
+    "sedan": "car",
+    "suv": "car",
+    "hatchback": "car",
+    "van": "car",
+    "vehicle": "car",
+    "lorry": "truck",
+    "semi": "truck",
+    "pickup": "truck",
+    "motorbike": "motorcycle",
+    "cyclist": "bicycle",
+    "bike": "bicycle",
+}
+
+
+def canonicalize_label(label: str) -> str:
+    """Normalize detector/VLM class synonyms into a canonical taxonomy."""
+    norm = label.strip().lower().replace("-", "_").replace(" ", "_")
+    return LABEL_ALIASES.get(norm, norm)
 
 
 @dataclass
@@ -86,31 +113,47 @@ def filter_missing_non_overlapping(
     ]
 
 
-def _match_vlm_detection(
-    primary: Detection2D,
-    vlm_dets: Sequence[Detection2D],
+def _bipartite_match_vlm(
+    prim_list: Sequence[Detection3D],
+    vlm_list: Sequence[Detection3D],
     min_iou: float,
-) -> Tuple[Optional[Detection2D], float, bool]:
-    """Find highest-IoU VLM detection in the same view, distinguishing label conflicts."""
-    best_same: Optional[Detection2D] = None
-    best_same_iou = 0.0
-    best_any: Optional[Detection2D] = None
-    best_any_iou = 0.0
+) -> Dict[int, Tuple[Detection2D, float, bool]]:
+    """Optimal 1-to-1 matching between primary and VLM detections using Hungarian assignment.
 
-    for v in vlm_dets:
-        iou = box_iou(primary.box, v.box)
-        if iou > best_any_iou:
-            best_any = v
-            best_any_iou = iou
-        if v.label.lower() == primary.label.lower() and iou >= min_iou and iou > best_same_iou:
-            best_same = v
-            best_same_iou = iou
+    Prevents multiple primary boxes from claiming the same VLM detection while
+    preferring same-label matches over label-conflicting spatial overlaps.
+    """
+    n_p = len(prim_list)
+    n_v = len(vlm_list)
+    if n_p == 0 or n_v == 0:
+        return {}
 
-    if best_same is not None:
-        return best_same, best_same_iou, False
-    if best_any is not None and best_any_iou >= min_iou:
-        return best_any, best_any_iou, True
-    return None, best_any_iou, False
+    cost = np.full((n_p, n_v), 1e6, dtype=np.float64)
+    iou_mat = np.zeros((n_p, n_v), dtype=np.float64)
+    same_mat = np.zeros((n_p, n_v), dtype=bool)
+
+    for i, p3 in enumerate(prim_list):
+        p_lbl = canonicalize_label(p3.detection.label)
+        for j, v3 in enumerate(vlm_list):
+            iou = box_iou(p3.detection.box, v3.detection.box)
+            iou_mat[i, j] = iou
+            if iou < min_iou:
+                continue
+            same = p_lbl == canonicalize_label(v3.detection.label)
+            same_mat[i, j] = same
+            # Prefer same-class high-IoU pairs strongly over label conflicts
+            cost[i, j] = (0.0 if same else 2.0) - iou
+
+    row_ind, col_ind = linear_sum_assignment(cost)
+    matches: Dict[int, Tuple[Detection2D, float, bool]] = {}
+    for i, j in zip(row_ind, col_ind):
+        if cost[i, j] < 1e5 and iou_mat[i, j] >= min_iou:
+            matches[int(i)] = (
+                vlm_list[int(j)].detection,
+                float(iou_mat[i, j]),
+                not bool(same_mat[i, j]),
+            )
+    return matches
 
 
 def _evaluate_cross_view_consistency(
@@ -125,7 +168,7 @@ def _evaluate_cross_view_consistency(
         `(spatial_score, supporting_matches, expected_visible_views, reasons)`
     """
     src_view = det3d.detection.view_id
-    src_label = det3d.detection.label.lower()
+    src_label = canonicalize_label(det3d.detection.label)
     expected_visible = 0
     supporting_matches = 0
     reasons: List[str] = []
@@ -149,15 +192,14 @@ def _evaluate_cross_view_consistency(
 
         expected_visible += 1
         candidates = other_view_dets.get(other_vid, [])
-        best_dist = float("inf")
         matched = False
         for cand in candidates:
-            if cand.detection.label.lower() != src_label:
+            if canonicalize_label(cand.detection.label) != src_label:
                 continue
             dist = euclidean_distance_3d(det3d.center_3d, cand.center_3d)
             if dist <= max_3d_distance_m:
                 matched = True
-                best_dist = min(best_dist, dist)
+                break
         if matched:
             supporting_matches += 1
 
@@ -170,6 +212,11 @@ def _evaluate_cross_view_consistency(
             reasons.append("cross_view_3d_mismatch")
 
     return round(spatial_score, 4), supporting_matches, expected_visible, reasons
+
+
+def _make_annotation_id(scene_id: str, view_id: str, idx: int, origin: str, label: str) -> str:
+    raw = f"{scene_id}:{view_id}:{origin}:{idx}:{label}".encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:12]
 
 
 def verify_multiview_scene(
@@ -185,31 +232,33 @@ def verify_multiview_scene(
 
     for view_id, prim_list in primary_dets_3d.items():
         vlm_list = vlm_dets_3d.get(view_id, [])
-        vlm_2d = [d.detection for d in vlm_list]
         existing_boxes = [d.detection.box for d in prim_list]
+        vlm_matches = _bipartite_match_vlm(prim_list, vlm_list, min_iou=cfg.min_iou_2d)
 
-        for det3d in prim_list:
+        for idx, det3d in enumerate(prim_list):
             det = det3d.detection
+            canon_label = canonicalize_label(det.label)
             disputes: List[str] = []
 
             if det.conf < cfg.min_primary_conf:
                 disputes.append("low_confidence")
 
-            vlm_match, iou_val, is_label_conflict = _match_vlm_detection(
-                det, vlm_2d, min_iou=cfg.min_iou_2d
-            )
-            if vlm_match is None:
+            match_info = vlm_matches.get(idx)
+            if match_info is None:
+                vlm_match = None
+                iou_val = max((box_iou(det.box, v.detection.box) for v in vlm_list), default=0.0)
+                is_label_conflict = False
                 vlm_conf = 0.0
                 disputes.append("vlm_disagreement")
-            elif is_label_conflict:
-                vlm_conf = vlm_match.conf
-                disputes.append(f"label_conflict:{det.label}_vs_{vlm_match.label}")
             else:
+                vlm_match, iou_val, is_label_conflict = match_info
                 vlm_conf = vlm_match.conf
-                if vlm_conf < cfg.min_vlm_conf:
+                if is_label_conflict:
+                    disputes.append(f"label_conflict:{canon_label}_vs_{canonicalize_label(vlm_match.label)}")
+                elif vlm_conf < cfg.min_vlm_conf:
                     disputes.append("low_vlm_confidence")
 
-            spatial_score, matches_3d, expected_vis, spatial_reasons = _evaluate_cross_view_consistency(
+            spatial_score, matches_3d, _, spatial_reasons = _evaluate_cross_view_consistency(
                 det3d=det3d,
                 all_view_calibs=calibrations,
                 other_view_dets=primary_dets_3d,
@@ -233,7 +282,7 @@ def verify_multiview_scene(
                 VerifiedAnnotation(
                     scene_id=scene_id,
                     view_id=view_id,
-                    label=det.label,
+                    label=canon_label,
                     x1=det.x1,
                     y1=det.y1,
                     x2=det.x2,
@@ -251,15 +300,18 @@ def verify_multiview_scene(
                     status=status,
                     dispute_reasons=disputes,
                     proposal_origin="dual_verified",
+                    truncated=det3d.truncated,
+                    annotation_id=_make_annotation_id(scene_id, view_id, idx, "dual", canon_label),
                 )
             )
 
         # Stage 3 (from evren): Discover non-overlapping VLM candidates missed by primary detector
-        for v_det3d in vlm_list:
+        for v_idx, v_det3d in enumerate(vlm_list):
             v_det = v_det3d.detection
             if v_det.conf < max(cfg.min_vlm_conf, 0.40):
                 continue
             if all(box_iou(v_det.box, eb) < cfg.max_existing_iou for eb in existing_boxes):
+                v_label = canonicalize_label(v_det.label)
                 spatial_score, matches_3d, _, spatial_reasons = _evaluate_cross_view_consistency(
                     det3d=v_det3d,
                     all_view_calibs=calibrations,
@@ -272,7 +324,7 @@ def verify_multiview_scene(
                     VerifiedAnnotation(
                         scene_id=scene_id,
                         view_id=view_id,
-                        label=v_det.label,
+                        label=v_label,
                         x1=v_det.x1,
                         y1=v_det.y1,
                         x2=v_det.x2,
@@ -290,6 +342,8 @@ def verify_multiview_scene(
                         status="review_required",
                         dispute_reasons=disputes,
                         proposal_origin="missing_discovery",
+                        truncated=v_det3d.truncated,
+                        annotation_id=_make_annotation_id(scene_id, view_id, v_idx, "missing", v_label),
                     )
                 )
 

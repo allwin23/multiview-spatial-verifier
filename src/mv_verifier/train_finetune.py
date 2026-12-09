@@ -17,11 +17,17 @@ from torch.utils.data import DataLoader
 
 from .augmentations import DetectionTransform
 from .calibration_eval import compute_ece, find_optimal_conf_threshold
-from .dataset import MultiViewDetectionDataset, build_datasets_from_verified_and_gt, verify_no_scene_leakage
+from .dataset import (
+    MultiViewDetectionDataset,
+    build_datasets_from_verified_and_gt,
+    summarize_class_distribution,
+    verify_no_scene_leakage,
+)
 from .detectors import DEFAULT_CLASSES, build_compact_detector
 from .error_analysis import analyze_errors_sliced
 from .ingest import load_scenes
 from .metrics import compute_latency_percentiles, evaluate_detections
+from .robustness import evaluate_robustness
 
 
 def _collate_fn(batch):
@@ -117,6 +123,9 @@ def run_finetuning(
     early_stopping_patience: int = 10,
     robust_aug: bool = False,
     resume_from: Optional[str | Path] = None,
+    min_consensus_score: float = 0.0,
+    hard_negatives_jsonl: Optional[str | Path] = None,
+    eval_robustness: bool = False,
 ) -> Dict[str, object]:
     """Fine-tune compact PyTorch detector on scene-grouped splits with AMP (on CUDA) and eval."""
     _set_seed(seed)
@@ -139,8 +148,11 @@ def run_finetuning(
         classes=DEFAULT_CLASSES,
         seed=seed,
         train_transform=train_tf,
+        min_consensus_score=min_consensus_score,
+        hard_negatives_jsonl=hard_negatives_jsonl,
     )
     verify_no_scene_leakage(splits)
+    train_class_dist = summarize_class_distribution(datasets["train"])
 
     model = build_compact_detector(
         num_classes=len(DEFAULT_CLASSES),
@@ -270,6 +282,13 @@ def run_finetuning(
     val_threshold_tuning = find_optimal_conf_threshold(val_preds, val_gt)
     test_ece = compute_ece(test_preds, test_gt)
     test_error_slices = analyze_errors_sliced(test_preds, test_gt, conf_threshold=conf_threshold)
+    test_robustness = (
+        evaluate_robustness(
+            model, datasets["test"], DEFAULT_CLASSES, device, conf_threshold=conf_threshold, seed=seed
+        )
+        if eval_robustness
+        else None
+    )
 
     report = {
         "arch": arch,
@@ -282,6 +301,7 @@ def run_finetuning(
         "learning_rate": lr,
         "robust_aug": robust_aug,
         "seed": seed,
+        "train_class_distribution": train_class_dist,
         "scene_splits": {k: len(v) for k, v in splits.items()},
         "scene_ids": splits,
         "val_before": val_before,
@@ -291,6 +311,7 @@ def run_finetuning(
         "val_threshold_tuning": val_threshold_tuning,
         "test_ece": test_ece,
         "test_error_slices": test_error_slices,
+        "test_robustness": test_robustness,
         "history": history,
         "checkpoints": {
             "best": str(best_ckpt_path),
